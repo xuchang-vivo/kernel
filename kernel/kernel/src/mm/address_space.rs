@@ -15,6 +15,8 @@
 extern crate alloc;
 
 #[cfg(paging)]
+mod demand;
+#[cfg(paging)]
 mod user_stack;
 #[cfg(paging)]
 pub use user_stack::UserStackLayout;
@@ -111,11 +113,15 @@ impl Vma {
 }
 
 #[cfg(paging)]
-#[must_use = "dropping the state releases its inactive mappings and tables"]
+#[must_use = "dropping the state releases its mappings and tables"]
 struct AddressSpaceState<F: FrameAllocator> {
     vmas: BTreeMap<usize, Vma>,
     mapper: PageMapper<F>,
     user_stack: Option<UserStackLayout>,
+    // Only explicitly owned regions may acquire frames on fault. Keep a sparse
+    // ledger so tearing down a large untouched reservation takes no page walks.
+    resident: BTreeMap<usize, alloc::vec::Vec<usize>>,
+    running: bool,
 }
 
 #[cfg(not(paging))]
@@ -137,10 +143,10 @@ type State = AddressSpaceState;
 
 /// A process's independent virtual address space.
 ///
-/// Paging spaces own inactive page tables and any initialized user-stack backing.
-/// Destruction releases backing before the tables. Hardware activation and TLB
-/// lifetime management must be integrated before installing the root on a CPU.
-#[must_use = "dropping an address space releases its inactive mappings and tables"]
+/// Owns its page tables, initial stack, private text and resident anonymous pages.
+/// A user run borrows the space through its final hardware detach. Destruction
+/// releases resident backing before releasing the table tree.
+#[must_use = "dropping an address space releases its mappings and tables"]
 pub struct AddressSpace {
     state: SpinLock<State>,
     mmap_min: usize,
@@ -178,7 +184,7 @@ impl AddressSpace {
         })
     }
 
-    /// Physical root of this space's inactive user page table.
+    /// Physical root of this space's user page table.
     #[cfg(paging)]
     pub fn root_address(&self) -> PhysicalAddress {
         self.state.irqsave_lock().mapper.root_address()
@@ -305,9 +311,17 @@ impl AddressSpace {
 
     /// Remove and return a snapshot of the VMA whose start address equals
     /// `start`, if any. A managed user-stack or guard VMA remains reserved and
-    /// returns `None`.
+    /// returns `None`. Private text and anonymous reservations release their
+    /// resident pages and can only be removed when no user thread is running.
     pub fn remove(&self, start: usize) -> Option<Vma> {
         let mut state = self.state.irqsave_lock();
+        #[cfg(paging)]
+        if state.resident.contains_key(&start) {
+            if state.running {
+                return None;
+            }
+            state.release_region(start);
+        }
         if state.manages_vma(start) {
             return None;
         }

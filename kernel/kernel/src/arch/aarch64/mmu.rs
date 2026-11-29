@@ -33,6 +33,31 @@ fn flush_tlb_all() {
     isb(SY);
 }
 
+/// Switch the local ASID-zero user translation regime while IRQs are masked.
+/// The caller pins the root through the matching detach.
+pub(super) unsafe fn switch_user_root(root: Option<PhysicalAddress>) {
+    dsb(SY);
+    TCR_EL1.modify(TCR_EL1::EPD0::DisableTTBR0Walks);
+    isb(SY);
+    flush_tlb_all();
+    TTBR0_EL1.set(root.map_or(0, |pa| pa.into_raw() as u64));
+    if root.is_some() {
+        TCR_EL1.modify(TCR_EL1::EPD0::EnableTTBR0Walks);
+    }
+    isb(SY);
+}
+
+pub(crate) fn publish_user_text(start: usize, size: usize) {
+    let ctr: usize;
+    unsafe { core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nostack, nomem)) };
+    let line = 4 << ((ctr >> 16) & 0xf);
+    for addr in (start..start + size).step_by(line) {
+        unsafe { core::arch::asm!("dc cvau, {addr}", addr = in(reg) addr, options(nostack)) };
+    }
+    // The execution VA differs from the direct-map alias used for writing.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 /// Publish kernel page-table changes and retire translations on every CPU
 /// in the inner-shareable domain before backing/table frames can be reused.
 pub(crate) fn sync_kernel_mappings() {

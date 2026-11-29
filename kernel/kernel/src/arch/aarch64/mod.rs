@@ -15,6 +15,8 @@
 pub(crate) mod asm;
 pub(crate) mod cpu;
 mod exception;
+#[cfg(paging)]
+pub use exception::run_user;
 pub mod irq;
 pub(crate) mod mmu;
 #[cfg(paging)]

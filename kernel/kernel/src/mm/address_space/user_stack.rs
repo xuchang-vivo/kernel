@@ -108,6 +108,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
+        if self.running {
+            return Err(error::code::EBUSY);
+        }
         self.validate_stack_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
@@ -126,8 +129,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     pub(super) fn manages_vma(&self, start: usize) -> bool {
-        self.user_stack
-            .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
+        self.resident.contains_key(&start)
+            || self
+                .user_stack
+                .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
     }
 
     pub(super) fn new(allocator: F) -> Result<Self, error::Error> {
@@ -138,6 +143,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             vmas: BTreeMap::new(),
             mapper,
             user_stack: None,
+            resident: BTreeMap::new(),
+            running: false,
         })
     }
 
@@ -146,6 +153,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         top: usize,
         size: usize,
     ) -> Result<UserStackLayout, error::Error> {
+        if self.running {
+            return Err(error::code::EBUSY);
+        }
         if self.user_stack.is_some() {
             return Err(error::code::EEXIST);
         }
@@ -184,9 +194,13 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
 impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
     fn drop(&mut self) {
+        debug_assert!(!self.running);
+        while let Some((&start, _)) = self.resident.first_key_value() {
+            self.release_region(start);
+        }
         if let Some(layout) = self.user_stack.take() {
             // SAFETY: state destruction has exclusive access, the recorded
-            // interval owns all its backing, and tables have never been active.
+            // interval owns all its backing, and all hardware users have detached.
             unsafe {
                 self.mapper.release_owned_range(
                     VirtualAddress::new(layout.bottom()),

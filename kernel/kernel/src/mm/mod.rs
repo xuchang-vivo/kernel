@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod address_space;
+pub(crate) mod page_fault;
 
 mod mem_attribute;
 pub use mem_attribute::{CachePolicy, MemAttribute, MemFlags, MemType};

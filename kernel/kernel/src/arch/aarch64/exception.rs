@@ -15,11 +15,12 @@
 use super::{irq, Context, NR_SWITCH};
 use crate::{
     arch::aarch64::{disable_local_irq, enable_local_irq},
+    mm::page_fault::{PageFaultAccess, PageFaultCause, PageFaultInfo, PageFaultOrigin},
     scheduler::{self, ContextSwitchHookHolder},
     support::sideeffect,
     syscalls::{dispatch_syscall, Context as ScContext},
 };
-use aarch64_cpu::registers::ESR_EL1;
+use aarch64_cpu::registers::{ESR_EL1, ESR_EL1::EC::Value as ExceptionClass, FAR_EL1};
 use core::{
     arch::{asm, naked_asm},
     mem::offset_of,
@@ -28,7 +29,7 @@ use core::{
 use tock_registers::interfaces::Readable;
 
 macro_rules! exception_handler {
-    ($name:ident, $cont:path) => {
+    ($name:ident, $cont:path $(, $extra_arg:literal)?) => {
         #[unsafe(no_mangle)]
         #[unsafe(naked)]
         unsafe extern "C" fn $name() -> ! {
@@ -36,8 +37,9 @@ macro_rules! exception_handler {
                 concat!(
                     crate::aarch64_save_context_prologue!(),
                     crate::aarch64_save_context!(),
+                    "mov x0, sp\n",
+                    $($extra_arg, "\n",)?
                     "
-                    mov x0, sp
                     bl {cont}
                     mov sp, x0
                     ",
@@ -119,13 +121,13 @@ unsafe extern "C" fn trap_sync() -> ! {
         "
         mov x19, lr
         mov x20, x0
-        bl {handle_svc}
+        bl {handle_sync_exception}
         mov sp, x0
         mov x1, x20
         mov lr, x19
         b {might_switch}
         ",
-        handle_svc = sym handle_svc,
+        handle_sync_exception = sym handle_sync_exception,
         might_switch = sym might_switch,
     );
 }
@@ -133,10 +135,10 @@ unsafe extern "C" fn trap_sync() -> ! {
 extern "C" fn might_switch(to: &mut Context, from: &mut Context) -> usize {
     let to_ptr = to as *mut _;
     let from_ptr = from as *mut _;
-    debug_assert_eq!(to_ptr != from_ptr, from.x8 == NR_SWITCH);
     if to_ptr == from_ptr {
         return from_ptr as usize;
     }
+    debug_assert_eq!(from.x8, NR_SWITCH);
     let hook_ptr = from.x0 as *mut scheduler::ContextSwitchHookHolder;
     let hook = unsafe { &mut *hook_ptr };
     scheduler::save_context_finish_hook(&mut *hook, from_ptr as usize)
@@ -148,14 +150,82 @@ fn prepare_for_context_switch(context: &Context) -> usize {
     scheduler::spin_until_ready_to_run(unsafe { hook.next_thread() })
 }
 
-extern "C" fn handle_svc(context: &mut Context) -> usize {
+// aarch64-cpu exposes ISS as one field. These subfields are specific to aborts.
+const ESR_ISS_FSC_MASK: u64 = 0x3f;
+const ESR_ISS_WNR: u64 = 1 << 6;
+
+extern "C" fn handle_sync_exception(context: &mut Context) -> usize {
     let esr = ESR_EL1.get();
-    let ec = (esr >> 26) & 0x3F;
+    let ec = ESR_EL1::EC.read_as_enum(esr);
     let old_sp = context as *const _ as usize;
-    if ec != 0x15 {
-        show_exception(ec, context);
-        return old_sp;
+
+    if ec == Some(ExceptionClass::SVC64) {
+        return handle_svc(context);
     }
+
+    if let Some(fault) = fault_info(esr) {
+        panic!("kernel page fault: {fault:x?}\n{context}");
+    }
+    show_exception(ESR_EL1::EC.read(esr), context);
+    old_sp
+}
+
+#[cfg(paging)]
+mod user;
+#[cfg(paging)]
+pub use user::run_user;
+
+fn decode_page_fault(
+    ec: ExceptionClass,
+    iss: u64,
+) -> Option<(PageFaultAccess, PageFaultOrigin, PageFaultCause)> {
+    let cause = match iss & ESR_ISS_FSC_MASK {
+        0x04..=0x07 => PageFaultCause::Translation,
+        0x08..=0x0b => PageFaultCause::AccessFlag,
+        0x0c..=0x0f => PageFaultCause::Permission,
+        _ => return None,
+    };
+    let access = match ec {
+        ExceptionClass::InstrAbortLowerEL | ExceptionClass::InstrAbortCurrentEL => {
+            PageFaultAccess::Execute
+        }
+        ExceptionClass::DataAbortLowerEL | ExceptionClass::DataAbortCurrentEL => {
+            if iss & ESR_ISS_WNR != 0 {
+                PageFaultAccess::Write
+            } else {
+                PageFaultAccess::Read
+            }
+        }
+        _ => return None,
+    };
+    let origin = match ec {
+        ExceptionClass::InstrAbortLowerEL | ExceptionClass::DataAbortLowerEL => {
+            PageFaultOrigin::User
+        }
+        _ => PageFaultOrigin::Kernel,
+    };
+    Some((access, origin, cause))
+}
+
+fn fault_info(esr: u64) -> Option<PageFaultInfo> {
+    let (access, origin, cause) =
+        decode_page_fault(ESR_EL1::EC.read_as_enum(esr)?, ESR_EL1::ISS.read(esr))?;
+    let address = FAR_EL1.get() as usize;
+    Some(PageFaultInfo {
+        // TBI0 ignores the top byte for user translations.
+        address: if origin == PageFaultOrigin::User {
+            address & 0x00ff_ffff_ffff_ffff
+        } else {
+            address
+        },
+        access,
+        origin,
+        cause: Some(cause),
+    })
+}
+
+fn handle_svc(context: &mut Context) -> usize {
+    let old_sp = context as *const _ as usize;
     if context.x8 == NR_SWITCH {
         return prepare_for_context_switch(context);
     }
@@ -175,8 +245,7 @@ extern "C" fn handle_svc(context: &mut Context) -> usize {
 
 extern "C" fn trap_exception(context: &mut Context) -> usize {
     let sp = context as *const _ as usize;
-    let esr = ESR_EL1.get();
-    let ec = (esr >> 26) & 0x3F;
+    let ec = ESR_EL1.read(ESR_EL1::EC);
     show_exception(ec, context);
     sp
 }
@@ -237,5 +306,60 @@ fn show_exception(ec: u64, context: &mut Context) {
         0x3A => panic!("Vector catch exception from AArch32 state\n======== error stack ======== \n{}",context),
         0x3C => panic!("BRK instruction execution\n======== error stack ======== \n{}",context),
         _ => todo!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn decodes_instruction_page_faults() {
+        assert_eq!(
+            decode_page_fault(ExceptionClass::InstrAbortLowerEL, 0x04),
+            Some((
+                PageFaultAccess::Execute,
+                PageFaultOrigin::User,
+                PageFaultCause::Translation
+            ))
+        );
+        assert_eq!(
+            decode_page_fault(ExceptionClass::InstrAbortCurrentEL, 0x0f),
+            Some((
+                PageFaultAccess::Execute,
+                PageFaultOrigin::Kernel,
+                PageFaultCause::Permission
+            ))
+        );
+    }
+
+    #[test]
+    fn decodes_data_page_fault_access() {
+        assert_eq!(
+            decode_page_fault(ExceptionClass::DataAbortLowerEL, 0x08),
+            Some((
+                PageFaultAccess::Read,
+                PageFaultOrigin::User,
+                PageFaultCause::AccessFlag
+            ))
+        );
+        assert_eq!(
+            decode_page_fault(ExceptionClass::DataAbortCurrentEL, 0x0c | ESR_ISS_WNR),
+            Some((
+                PageFaultAccess::Write,
+                PageFaultOrigin::Kernel,
+                PageFaultCause::Permission
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_non_page_fault_aborts() {
+        assert_eq!(
+            decode_page_fault(ExceptionClass::DataAbortCurrentEL, 0x10),
+            None
+        );
+        assert_eq!(decode_page_fault(ExceptionClass::SVC64, 0x04), None);
     }
 }
